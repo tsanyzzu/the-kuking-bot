@@ -2,8 +2,8 @@ import ssl
 import sys
 from functools import partial
 from typing import Annotated, TypedDict, List, Optional
-import psycopg
 from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import StateGraph, END
@@ -122,14 +122,27 @@ def route_decision(state: AgentState) -> str:
 async def create_cooking_agent(pool: asyncpg.Pool):
     clean_url = settings.SUPABASE_DB_URL.split("?")[0]
     
-    # Inisialisasi checkpointer 
-    checkpointer_conn = await psycopg.AsyncConnection.connect(
-        clean_url,
-        autocommit=True,
-        row_factory=dict_row
+    # Inisialisasi checkpointer
+    checkpointer_pool = AsyncConnectionPool(
+        conninfo=clean_url,
+        min_size=1,
+        max_size=4,
+        open=False,
+        check=AsyncConnectionPool.check_connection,
+        max_idle=300.0,
+        kwargs={
+            "autocommit": True,
+            "prepare_threshold": None,
+            "row_factory": dict_row,
+        },
     )
-    checkpointer = AsyncPostgresSaver(checkpointer_conn)
-    await checkpointer.setup()  
+    await checkpointer_pool.open()
+    try:
+        checkpointer = AsyncPostgresSaver(checkpointer_pool)
+        await checkpointer.setup()
+    except Exception:
+        await checkpointer_pool.close()
+        raise
     
     workflow = StateGraph(AgentState)
     
@@ -157,4 +170,4 @@ async def create_cooking_agent(pool: asyncpg.Pool):
     workflow.add_edge("pantry", END)
     workflow.add_edge("general", END)
     
-    return workflow.compile(checkpointer=checkpointer), checkpointer_conn
+    return workflow.compile(checkpointer=checkpointer), checkpointer_pool

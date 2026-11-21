@@ -11,6 +11,34 @@ def get_ssl_context() -> ssl.SSLContext:
     ctx.verify_mode = ssl.CERT_NONE
     return ctx
 
+async def init_db_tables(pool: asyncpg.Pool) -> None:
+    """Memastikan tabel aplikasi tersedia di database sebelum menerima trafik."""
+    async with pool.acquire() as conn:
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS expenses (
+                id SERIAL PRIMARY KEY,
+                telegram_user_id BIGINT NOT NULL,
+                item_name TEXT NOT NULL,
+                category TEXT NOT NULL,
+                quantity_note TEXT,
+                amount_idr INTEGER NOT NULL,
+                created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+            );
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS user_pantry (
+                id SERIAL PRIMARY KEY,
+                telegram_user_id BIGINT NOT NULL,
+                ingredient_name TEXT NOT NULL,
+                updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+                CONSTRAINT unique_user_ingredient UNIQUE (telegram_user_id, ingredient_name)
+            );
+            """
+        )
+
 async def init_db_pool() -> asyncpg.Pool:
     global _pool
     if _pool is None:
@@ -21,8 +49,10 @@ async def init_db_pool() -> asyncpg.Pool:
             ssl=get_ssl_context(),
             min_size=1,
             max_size=4,
-            command_timeout=15.0
+            command_timeout=15.0,
+            statement_cache_size=0,
         )
+        await init_db_tables(_pool)
     return _pool
 
 async def get_user_pantry(pool: asyncpg.Pool, user_id: int) -> List[str]:

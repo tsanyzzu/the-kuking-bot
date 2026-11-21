@@ -1,6 +1,8 @@
 import sys
 import asyncio
 import logging
+import secrets
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -31,7 +33,9 @@ logger = logging.getLogger("kuking.main")
 async def lifespan(app: FastAPI):
     logger.info("Memulai inisialisasi koneksi database & state machine LangGraph...")
     pool = await init_db_pool()
-    agent, checkpointer_conn = await create_cooking_agent(pool)
+    agent, checkpointer_pool = await create_cooking_agent(pool)
+    background_tasks: set[asyncio.Task] = set()
+    seen_updates: OrderedDict[int, None] = OrderedDict()
     
     bot: Optional[Bot] = None
     dp: Optional[Dispatcher] = None
@@ -46,6 +50,7 @@ async def lifespan(app: FastAPI):
         dp = Dispatcher()
         dp.include_router(bot_router)
         dp.workflow_data["agent"] = agent
+        dp.workflow_data["pool"] = pool
 
         if settings.WEBHOOK_URL:
             webhook_full_url = f"{settings.WEBHOOK_URL.rstrip('/')}{settings.WEBHOOK_PATH}"
@@ -61,20 +66,32 @@ async def lifespan(app: FastAPI):
                 except Exception as e:
                     logger.error(f"Gagal mendaftarkan webhook ke Telegram: {e}")
 
-            asyncio.create_task(register_webhook())
+            reg_task = asyncio.create_task(register_webhook())
+            background_tasks.add(reg_task)
+            reg_task.add_done_callback(lambda t: _on_task_done(t, background_tasks))
         else:
             logger.info("WEBHOOK_URL tidak ditentukan. Pendaftaran webhook otomatis dilewati.")
 
     app.state.pool = pool
     app.state.agent = agent
-    app.state.checkpointer_conn = checkpointer_conn
+    app.state.checkpointer_pool = checkpointer_pool
     app.state.bot = bot
     app.state.dp = dp
+    app.state.background_tasks = background_tasks
+    app.state.seen_updates = seen_updates
 
     logger.info(f"Kuking Application siap beroperasi pada {settings.HOST}:{settings.PORT}")
     yield
 
     logger.info("Memulai proses graceful shutdown...")
+    if background_tasks:
+        logger.info(f"Menunggu {len(background_tasks)} background task selesai...")
+        _, pending = await asyncio.wait(background_tasks, timeout=15.0)
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
     if bot:
         try:
             await bot.session.close()
@@ -83,8 +100,8 @@ async def lifespan(app: FastAPI):
             logger.error(f"Error saat menutup sesi bot: {e}")
 
     try:
-        await checkpointer_conn.close()
-        logger.info("Koneksi checkpointer database ditutup.")
+        await checkpointer_pool.close()
+        logger.info("Pool checkpointer database ditutup.")
     except Exception as e:
         logger.error(f"Error saat menutup checkpointer: {e}")
 
@@ -93,6 +110,21 @@ async def lifespan(app: FastAPI):
         logger.info("Connection pool asyncpg ditutup.")
     except Exception as e:
         logger.error(f"Error saat menutup pool database: {e}")
+
+async def _process_update(dp: Dispatcher, bot: Bot, update: types.Update) -> None:
+    """Memproses update Telegram secara asinkron di background task."""
+    try:
+        await dp.feed_update(bot, update)
+    except Exception as e:
+        logger.exception(f"Error saat memproses update_id={update.update_id} di background: {e}")
+
+def _on_task_done(task: asyncio.Task, background_tasks: set[asyncio.Task]) -> None:
+    """Membersihkan referensi background task dan mencatat uncaught exception."""
+    background_tasks.discard(task)
+    if not task.cancelled():
+        exc = task.exception()
+        if exc is not None:
+            logger.error("Unhandled exception pada background task", exc_info=exc)
 
 app = FastAPI(
     title="Kuking - Cooking & Expense Assistant",
@@ -125,8 +157,11 @@ async def telegram_webhook(
             detail="Bot Telegram belum terkonfigurasi pada server ini."
         )
 
-    # Validasi secret 
-    if settings.WEBHOOK_SECRET and x_telegram_bot_api_secret_token != settings.WEBHOOK_SECRET:
+    # Validasi secret
+    if settings.WEBHOOK_SECRET and (
+        not x_telegram_bot_api_secret_token
+        or not secrets.compare_digest(x_telegram_bot_api_secret_token, settings.WEBHOOK_SECRET)
+    ):
         logger.warning("Request webhook ditolak: secret token tidak cocok.")
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -136,11 +171,24 @@ async def telegram_webhook(
     try:
         payload = await request.json()
         update = types.Update.model_validate(payload, context={"bot": bot})
-        await dp.feed_update(bot, update)
-        return {"ok": True}
     except Exception as e:
-        logger.exception(f"Error saat memproses update webhook: {e}")
-        return JSONResponse(status_code=status.HTTP_200_OK, content={"ok": False, "error": str(e)})
+        logger.exception(f"Payload webhook tidak valid: {e}")
+        return JSONResponse(status_code=status.HTTP_200_OK, content={"ok": False, "error": "Invalid update payload"})
+
+    seen_updates: Optional[OrderedDict[int, None]] = getattr(request.app.state, "seen_updates", None)
+    if seen_updates is not None:
+        if update.update_id in seen_updates:
+            logger.info(f"Mengabaikan update duplikat: update_id={update.update_id}")
+            return {"ok": True}
+        seen_updates[update.update_id] = None
+        if len(seen_updates) > 1000:
+            seen_updates.popitem(last=False)
+
+    background_tasks: set[asyncio.Task] = getattr(request.app.state, "background_tasks", set())
+    task = asyncio.create_task(_process_update(dp, bot, update))
+    background_tasks.add(task)
+    task.add_done_callback(lambda t: _on_task_done(t, background_tasks))
+    return {"ok": True}
 
 def run():
     """Fungsi pembantu untuk menjalankan server uvicorn."""
