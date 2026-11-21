@@ -17,8 +17,6 @@ WORKDIR $HOME/app
 # Install depedencies pyproject.toml and source code
 COPY --chown=user:user pyproject.toml README.md ./
 COPY --chown=user:user src/ ./src/
-
 RUN pip install --no-cache-dir --user .
 
-# Run 
 CMD ["sh", "-c", "uvicorn kuking.main:app --host 0.0.0.0 --port ${PORT:-7860}"]
